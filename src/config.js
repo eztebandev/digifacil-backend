@@ -9,6 +9,24 @@ dotenv.config();
 
 const isProdEnvironment = appEnv === "production" || appEnv === "prod";
 
+function normalizeOrigin(value) {
+  try {
+    return new URL(String(value || "").trim()).origin;
+  } catch {
+    return null;
+  }
+}
+
+const defaultClientOrigins = isProdEnvironment
+  ? ["https://digifacil.online", "https://www.digifacil.online"]
+  : ["http://localhost:5173"];
+const configuredClientOrigins = [process.env.CLIENT_URL, process.env.CLIENT_URLS]
+  .filter(Boolean)
+  .flatMap((value) => value.split(","))
+  .map(normalizeOrigin)
+  .filter(Boolean);
+const clientOrigins = [...new Set([...defaultClientOrigins, ...configuredClientOrigins])];
+
 if (!process.env.DATABASE_URL) {
   process.env.DATABASE_URL = isProdEnvironment
     ? process.env.DATABASE_URL_PROD
@@ -49,7 +67,8 @@ export const config = {
   isProdEnvironment,
   databaseUrl: process.env.DATABASE_URL,
   port: Number(process.env.PORT) || 4000,
-  clientUrl: process.env.CLIENT_URL || "http://localhost:5173",
+  clientUrl: clientOrigins[0],
+  clientOrigins,
   jwtSecret: process.env.JWT_SECRET || "digifacil-super-secret",
   adminEmail: process.env.ADMIN_EMAIL || "admin@digifacil.lat",
   adminPassword: process.env.ADMIN_PASSWORD || "Digifacil2026!",

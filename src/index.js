@@ -13,7 +13,7 @@ app.set("trust proxy", 1);
 
 app.use(
   cors({
-    origin: config.clientUrl,
+    origin: config.clientOrigins,
   })
 );
 app.use(express.json({ limit: "12mb" }));
