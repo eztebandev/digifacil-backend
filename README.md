@@ -71,7 +71,7 @@ La API queda disponible en `http://localhost:4000`.
 
 ## Pagos e inscripciones manuales
 
-El administrador registra pagos por Yape o transferencia desde **Inscripciones / pagos**. Puede asociar la operación a un interesado o registrarla directamente, adjuntar un comprobante PNG/JPG/WebP/PDF de hasta 8 MB y revisar el abono antes de confirmar. El archivo queda en el bucket privado `digifacil-payment-proofs` de Supabase y el panel recibe un enlace firmado que vence en 5 minutos.
+El administrador registra pagos por Yape o transferencia desde **Inscripciones / pagos**. Puede asociar la operación a un interesado o registrarla directamente, adjuntar un comprobante PNG/JPG/WebP/PDF de hasta 8 MB y revisar el abono antes de confirmar. El archivo se guarda en el bucket público `digifacil-comprobantes` de Supabase, bajo una ruta por inscripción. PostgreSQL conserva la ruta y metadatos; el panel abre la URL pública del objeto. Cualquier persona que obtenga esa URL puede ver el archivo.
 
 Al confirmar, la plataforma activa la matrícula del grupo. Para una cuenta nueva crea un usuario inactivo y envía por Resend un enlace de un solo uso, vigente por 48 horas, para que el alumno configure su propia contraseña. La API puede guardar la matrícula aunque Resend no esté configurado; el panel muestra el estado y permite reenviar el acceso cuando se configure.
 

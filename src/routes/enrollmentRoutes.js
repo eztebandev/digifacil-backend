@@ -9,7 +9,7 @@ import { parseValidPhone } from "../lib/phone.js";
 import { lockGroupAndAssertSeat } from "../lib/groupCapacity.js";
 
 const router = Router();
-const proofBucket = "digifacil-payment-proofs";
+const proofBucket = "digifacil-comprobantes";
 const allowedProofTypes = new Set(["image/png", "image/jpeg", "image/webp", "application/pdf"]);
 const maxProofSize = 8 * 1024 * 1024;
 
@@ -54,17 +54,21 @@ function storageHeaders() {
 
 async function ensureProofBucket() {
   if (!config.supabaseUrl || !config.supabaseServiceRoleKey) {
-    throw new Error("Falta configurar el almacenamiento privado de Supabase.");
+    throw new Error("Falta configurar el almacenamiento de comprobantes de Supabase.");
   }
   const baseUrl = config.supabaseUrl.replace(/\/$/, "");
   const existing = await fetch(`${baseUrl}/storage/v1/bucket/${proofBucket}`, { headers: storageHeaders() });
-  if (existing.ok) return;
+  if (existing.ok) {
+    const bucket = await existing.json().catch(() => ({}));
+    if (bucket.public !== true) throw new Error(`El bucket ${proofBucket} debe estar configurado como público.`);
+    return;
+  }
   const existingBody = await existing.json().catch(() => ({}));
   const bucketMissing = existing.status === 404
     || existingBody.code === "NoSuchBucket"
     || String(existingBody.statusCode) === "404";
   if (!bucketMissing) {
-    throw new Error(`No se pudo comprobar el bucket privado de comprobantes (${existing.status}).`);
+    throw new Error(`No se pudo comprobar el bucket público de comprobantes (${existing.status}).`);
   }
 
   const created = await fetch(`${baseUrl}/storage/v1/bucket`, {
@@ -73,15 +77,20 @@ async function ensureProofBucket() {
     body: JSON.stringify({
       id: proofBucket,
       name: proofBucket,
-      public: false,
+      public: true,
       file_size_limit: maxProofSize,
       allowed_mime_types: [...allowedProofTypes],
     }),
   });
-  if (!created.ok && created.status !== 409) {
+    if (!created.ok && created.status !== 409) {
     const errorText = await created.text().catch(() => "");
     throw new Error(`No se pudo crear el almacenamiento de comprobantes (${created.status}): ${errorText.slice(0, 250)}`);
   }
+    if (created.status === 409) {
+      const duplicate = await fetch(`${baseUrl}/storage/v1/bucket/${proofBucket}`, { headers: storageHeaders() });
+      const bucket = await duplicate.json().catch(() => ({}));
+      if (!duplicate.ok || bucket.public !== true) throw new Error(`El bucket ${proofBucket} existe, pero no está configurado como público.`);
+    }
 }
 
 async function createUsername(tx, email) {
@@ -321,19 +330,8 @@ router.get("/:id/payment-proof", authenticateAdmin, async (req, res, next) => {
     if (!order?.paymentProofPath) return res.status(404).json({ message: "No hay comprobante adjunto." });
     await ensureProofBucket();
     const baseUrl = config.supabaseUrl.replace(/\/$/, "");
-    const response = await fetch(`${baseUrl}/storage/v1/object/sign/${proofBucket}/${safeStoragePath(order.paymentProofPath)}`, {
-      method: "POST",
-      headers: { ...storageHeaders(), "Content-Type": "application/json" },
-      body: JSON.stringify({ expiresIn: 300 }),
-    });
-    if (!response.ok) return res.status(502).json({ message: "No se pudo generar el enlace privado del comprobante." });
-    const result = await response.json();
-    const signedPath = result.signedURL || result.signedUrl;
-    if (!signedPath) return res.status(502).json({ message: "Supabase no devolvió el enlace del comprobante." });
-    const url = signedPath.startsWith("http")
-      ? signedPath
-      : `${baseUrl}${signedPath.startsWith("/storage/v1/") ? "" : "/storage/v1"}${signedPath.startsWith("/") ? signedPath : `/${signedPath}`}`;
-    res.json({ url, expiresIn: 300 });
+    const url = `${baseUrl}/storage/v1/object/public/${proofBucket}/${safeStoragePath(order.paymentProofPath)}`;
+    res.json({ url, public: true });
   } catch (error) { next(error); }
 });
 
