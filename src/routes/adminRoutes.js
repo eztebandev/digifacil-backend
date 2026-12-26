@@ -5,6 +5,8 @@ import crypto from "crypto";
 import { config } from "../config.js";
 import { authenticateAdmin } from "../middleware/authMiddleware.js";
 import { prisma } from "../lib/prisma.js";
+import { parseValidPhone } from "../lib/phone.js";
+import { lockGroupAndAssertSeat } from "../lib/groupCapacity.js";
 
 const router = Router();
 
@@ -36,6 +38,58 @@ function normalizeOptionalText(value) {
   if (value == null) return null;
   const parsed = String(value).trim();
   return parsed || null;
+}
+
+function normalizeStudentPhone(value, countryCode) {
+  const rawPhone = typeof value === "string" ? value.trim() : "";
+  if (!rawPhone) return { phone: null, countryCode: null, normalizedPhone: null };
+  const region = typeof countryCode === "string" ? countryCode.trim().toUpperCase() : "";
+  if (region && !/^[A-Z]{2}$/.test(region)) {
+    return { error: "Selecciona un país válido para el teléfono del alumno." };
+  }
+  const parsed = parseValidPhone(rawPhone, region || null);
+  if (!parsed) return { error: "Escribe un teléfono válido para el país seleccionado." };
+  return {
+    phone: parsed.formatInternational(),
+    countryCode: parsed.country || region || null,
+    normalizedPhone: parsed.number,
+  };
+}
+
+function normalizeEmail(value) {
+  const email = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : null;
+}
+
+function normalizeCapacity(value) {
+  const capacity = Number(value ?? 15);
+  return Number.isInteger(capacity) && capacity > 0 && capacity <= 1000 ? capacity : null;
+}
+
+function withGroupCapacity(group) {
+  const occupiedSeats = group.enrollments.filter((enrollment) => enrollment.status === "ACTIVE").length;
+  const reservedSeats = group.enrollmentOrders.length;
+  const firstSession = group.sessions[0] || null;
+  const lastSession = group.sessions[group.sessions.length - 1] || null;
+  const startDate = firstSession?.startAt || null;
+  const endDate = lastSession?.endAt || null;
+  const finished = endDate ? new Date(endDate).getTime() < Date.now() : false;
+  const status = finished ? "FINISHED" : occupiedSeats + reservedSeats >= group.capacity ? "FULL" : "OPEN";
+  return {
+    ...group,
+    occupiedSeats,
+    reservedSeats,
+    availableSeats: Math.max(0, group.capacity - occupiedSeats - reservedSeats),
+    startDate,
+    endDate,
+    capacityStatus: status,
+    waitlistEntries: group.waitlistEntries.map((entry, index) => ({
+      ...entry,
+      position: entry.status === "WAITING" || entry.status === "OFFERED"
+        ? group.waitlistEntries.filter((item) => ["WAITING", "OFFERED"].includes(item.status)).findIndex((item) => item.id === entry.id) + 1
+        : null,
+    })),
+  };
 }
 
 function hasAnyValue(row) {
@@ -133,6 +187,196 @@ router.get("/courses", authenticateAdmin, async (_req, res, next) => {
       orderBy: { createdAt: "desc" },
     }));
   } catch (error) { next(error); }
+});
+
+router.get("/dashboard/metrics", authenticateAdmin, async (req, res, next) => {
+  try {
+    const period = ["30d", "90d", "all"].includes(req.query.period) ? req.query.period : "30d";
+    const periodStart = period === "all"
+      ? null
+      : new Date(Date.now() - (period === "90d" ? 90 : 30) * 24 * 60 * 60 * 1000);
+    const leadWhere = periodStart ? { createdAt: { gte: periodStart } } : {};
+    const paidOrderWhere = {
+      status: "CONFIRMED",
+      ...(periodStart ? { paidAt: { gte: periodStart } } : {}),
+    };
+
+    const [leadCount, cohortLeads, revenueGroups, requestedCourseGroups, groups] = await Promise.all([
+      prisma.lead.count({ where: leadWhere }),
+      prisma.lead.findMany({ where: leadWhere, select: { id: true } }),
+      prisma.enrollmentOrder.groupBy({
+        by: ["currency"],
+        where: paidOrderWhere,
+        _sum: { amount: true },
+        _count: { _all: true },
+        orderBy: { currency: "asc" },
+      }),
+      prisma.lead.groupBy({
+        by: ["courseId"],
+        where: { ...leadWhere, courseId: { not: null } },
+        _count: { _all: true },
+        orderBy: { _count: { courseId: "desc" } },
+        take: 5,
+      }),
+      prisma.courseGroup.findMany({
+        include: {
+          course: { select: { id: true, title: true } },
+          sessions: { select: { startAt: true, endAt: true }, orderBy: { startAt: "asc" } },
+          enrollments: { where: { status: "ACTIVE" }, select: { id: true } },
+          enrollmentOrders: { where: { status: "PAYMENT_REPORTED" }, select: { id: true } },
+        },
+      }),
+    ]);
+
+    const cohortLeadIds = cohortLeads.map((lead) => lead.id);
+    const paidCohortLeadIds = cohortLeadIds.length
+      ? await prisma.enrollmentOrder.findMany({
+        where: { status: "CONFIRMED", leadId: { in: cohortLeadIds } },
+        distinct: ["leadId"],
+        select: { leadId: true },
+      })
+      : [];
+    const requestedCourseIds = requestedCourseGroups.map((row) => row.courseId).filter(Boolean);
+    const requestedCourses = requestedCourseIds.length
+      ? await prisma.course.findMany({ where: { id: { in: requestedCourseIds } }, select: { id: true, title: true } })
+      : [];
+    const courseTitleById = new Map(requestedCourses.map((course) => [course.id, course.title]));
+
+    const groupOccupancy = groups.map((group) => {
+      const occupiedSeats = group.enrollments.length;
+      const reservedSeats = group.enrollmentOrders.length;
+      const startDate = group.sessions[0]?.startAt || null;
+      const endDate = group.sessions[group.sessions.length - 1]?.endAt || null;
+      const finished = endDate ? new Date(endDate).getTime() < Date.now() : false;
+      return {
+        id: group.id,
+        name: group.name,
+        courseTitle: group.course.title,
+        capacity: group.capacity,
+        occupiedSeats,
+        reservedSeats,
+        availableSeats: Math.max(0, group.capacity - occupiedSeats - reservedSeats),
+        occupancyPercent: group.capacity > 0 ? Math.min(100, Math.round(((occupiedSeats + reservedSeats) / group.capacity) * 100)) : 0,
+        startDate,
+        status: finished ? "FINISHED" : occupiedSeats + reservedSeats >= group.capacity ? "FULL" : "OPEN",
+      };
+    }).sort((a, b) => {
+      if (a.status === "FINISHED" && b.status !== "FINISHED") return 1;
+      if (b.status === "FINISHED" && a.status !== "FINISHED") return -1;
+      return new Date(a.startDate || "9999-12-31") - new Date(b.startDate || "9999-12-31");
+    });
+
+    res.json({
+      period,
+      periodStart,
+      leads: {
+        total: leadCount,
+        paidConversions: paidCohortLeadIds.length,
+        conversionRate: leadCount ? Math.round((paidCohortLeadIds.length / leadCount) * 1000) / 10 : 0,
+      },
+      revenue: revenueGroups.map((row) => ({
+        currency: row.currency,
+        amount: Number(row._sum.amount || 0),
+        confirmedPayments: row._count._all,
+      })),
+      mostRequestedCourses: requestedCourseGroups.map((row) => ({
+        courseId: row.courseId,
+        title: courseTitleById.get(row.courseId) || "Curso eliminado",
+        inquiries: row._count._all,
+      })),
+      groupOccupancy,
+    });
+  } catch (error) { next(error); }
+});
+
+router.get("/leads", authenticateAdmin, async (_req, res, next) => {
+  try {
+    const leads = await prisma.lead.findMany({
+      include: { course: { select: { id: true, title: true } } },
+      orderBy: [{ createdAt: "desc" }],
+    });
+    const contactIndex = new Map();
+    const relatedByLeadId = new Map(leads.map((lead) => [lead.id, new Map()]));
+
+    for (const lead of leads) {
+      const keys = [
+        lead.normalizedEmail ? [`email:${lead.normalizedEmail}`, "correo"] : null,
+        lead.normalizedPhone ? [`phone:${lead.normalizedPhone}`, "teléfono"] : null,
+      ].filter(Boolean);
+
+      for (const [key, matchedBy] of keys) {
+        const matches = contactIndex.get(key) || [];
+        for (const match of matches) {
+          relatedByLeadId.get(lead.id).set(match.id, {
+            lead: match,
+            matchingFields: [...(relatedByLeadId.get(lead.id).get(match.id)?.matchingFields || []), matchedBy],
+          });
+          relatedByLeadId.get(match.id).set(lead.id, {
+            lead,
+            matchingFields: [...(relatedByLeadId.get(match.id).get(lead.id)?.matchingFields || []), matchedBy],
+          });
+        }
+        contactIndex.set(key, [...matches, lead]);
+      }
+    }
+
+    res.json(leads.map((lead) => {
+      const { normalizedEmail, ...publicLead } = lead;
+      const relatedInquiries = [...relatedByLeadId.get(lead.id).values()]
+        .map(({ lead: match, matchingFields }) => ({
+          id: match.id,
+          course: match.course,
+          createdAt: match.createdAt,
+          status: match.status,
+          source: match.source,
+          campaign: match.campaign,
+          matchingFields,
+        }))
+        .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+      return { ...publicLead, relatedInquiries };
+    }));
+  } catch (error) { next(error); }
+});
+
+router.patch("/leads/:id", authenticateAdmin, async (req, res, next) => {
+  try {
+    const data = {};
+    if (Object.hasOwn(req.body || {}, "status")) {
+      const validStatuses = ["NEW", "CONTACTED", "QUALIFIED", "CONVERTED", "LOST"];
+      if (!validStatuses.includes(req.body.status)) {
+        return res.status(400).json({ message: "Estado de seguimiento no válido." });
+      }
+      data.status = req.body.status;
+    }
+    if (Object.hasOwn(req.body || {}, "notes")) {
+      if (typeof req.body.notes !== "string" || req.body.notes.length > 5000) {
+        return res.status(400).json({ message: "Las notas no pueden superar los 5000 caracteres." });
+      }
+      data.notes = req.body.notes.trim() || null;
+    }
+    if (Object.hasOwn(req.body || {}, "followUpAt")) {
+      if (req.body.followUpAt == null || req.body.followUpAt === "") {
+        data.followUpAt = null;
+      } else {
+        const followUpAt = new Date(req.body.followUpAt);
+        if (Number.isNaN(followUpAt.getTime())) {
+          return res.status(400).json({ message: "La fecha de seguimiento no es válida." });
+        }
+        data.followUpAt = followUpAt;
+      }
+    }
+    if (!Object.keys(data).length) return res.status(400).json({ message: "No hay cambios para guardar." });
+
+    const lead = await prisma.lead.update({
+      where: { id: req.params.id },
+      data,
+      include: { course: { select: { id: true, title: true } } },
+    });
+    res.json(lead);
+  } catch (error) {
+    if (error?.code === "P2025") return res.status(404).json({ message: "Interesado no encontrado." });
+    next(error);
+  }
 });
 
 router.get("/categories", authenticateAdmin, async (_req, res, next) => {
@@ -369,35 +613,39 @@ router.delete("/courses/:id", authenticateAdmin, async (req, res, next) => {
 router.get("/users/students", authenticateAdmin, async (_req, res, next) => {
   try {
     const rows = await prisma.studentProfile.findMany({ include: { user: true }, orderBy: { createdAt: "desc" } });
-    res.json(rows.map((s) => ({ id: s.id, firstName: s.firstName, lastName: s.lastName, phone: s.phone, email: s.user.email, username: s.user.username, userId: s.userId })));
+    res.json(rows.map((s) => ({ id: s.id, firstName: s.firstName, lastName: s.lastName, phone: s.phone, countryCode: s.countryCode, normalizedPhone: s.normalizedPhone, email: s.user.email, username: s.user.username, userId: s.userId })));
   } catch (error) { next(error); }
 });
 
 router.post("/users/students", authenticateAdmin, async (req, res, next) => {
   try {
-    const { firstName, lastName, phone, email, username, password } = req.body;
+    const { firstName, lastName, phone, countryCode, email, username, password } = req.body;
+    const normalizedPhone = normalizeStudentPhone(phone, countryCode);
+    if (normalizedPhone.error) return res.status(400).json({ message: normalizedPhone.error });
     const passwordHash = await bcrypt.hash(String(password), 10);
     const created = await prisma.$transaction(async (tx) => {
       const user = await tx.user.create({ data: { email: String(email).toLowerCase(), username: String(username).toLowerCase(), passwordHash, role: "STUDENT" } });
-      return tx.studentProfile.create({ data: { userId: user.id, firstName: String(firstName), lastName: String(lastName), phone: phone || null }, include: { user: true } });
+      return tx.studentProfile.create({ data: { userId: user.id, firstName: String(firstName), lastName: String(lastName), ...normalizedPhone }, include: { user: true } });
     });
-    res.status(201).json({ id: created.id, firstName: created.firstName, lastName: created.lastName, phone: created.phone, email: created.user.email, username: created.user.username, userId: created.userId });
+    res.status(201).json({ id: created.id, firstName: created.firstName, lastName: created.lastName, phone: created.phone, countryCode: created.countryCode, normalizedPhone: created.normalizedPhone, email: created.user.email, username: created.user.username, userId: created.userId });
   } catch (error) { next(error); }
 });
 router.put("/users/students/:id", authenticateAdmin, async (req, res, next) => {
   try {
-    const { firstName, lastName, phone, email, username, password } = req.body;
+    const { firstName, lastName, phone, countryCode, email, username, password } = req.body;
+    const normalizedPhone = normalizeStudentPhone(phone, countryCode);
+    if (normalizedPhone.error) return res.status(400).json({ message: normalizedPhone.error });
     const updated = await prisma.$transaction(async (tx) => {
       const profile = await tx.studentProfile.update({
         where: { id: req.params.id },
-        data: { firstName: String(firstName), lastName: String(lastName), phone: phone || null },
+        data: { firstName: String(firstName), lastName: String(lastName), ...normalizedPhone },
       });
       const data = { email: String(email).toLowerCase(), username: String(username).toLowerCase() };
       if (password) data.passwordHash = await bcrypt.hash(String(password), 10);
       const user = await tx.user.update({ where: { id: profile.userId }, data });
       return { profile, user };
     });
-    res.json({ id: updated.profile.id, firstName: updated.profile.firstName, lastName: updated.profile.lastName, phone: updated.profile.phone, email: updated.user.email, username: updated.user.username, userId: updated.profile.userId });
+    res.json({ id: updated.profile.id, firstName: updated.profile.firstName, lastName: updated.profile.lastName, phone: updated.profile.phone, countryCode: updated.profile.countryCode, normalizedPhone: updated.profile.normalizedPhone, email: updated.user.email, username: updated.user.username, userId: updated.profile.userId });
   } catch (error) { next(error); }
 });
 router.delete("/users/students/:id", authenticateAdmin, async (req, res, next) => {
@@ -458,7 +706,104 @@ router.delete("/users/teachers/:id", authenticateAdmin, async (req, res, next) =
 
 router.get("/groups", authenticateAdmin, async (_req, res, next) => {
   try {
-    res.json(await prisma.courseGroup.findMany({ include: { course: true, teachers: { include: { teacher: true } }, enrollments: { include: { student: { include: { user: true } }, certificates: true } }, sessions: { include: { materials: true }, orderBy: { startAt: "asc" } } }, orderBy: { createdAt: "desc" } }));
+    const groups = await prisma.courseGroup.findMany({
+      include: {
+        course: true,
+        teachers: { include: { teacher: true } },
+        enrollments: { include: { student: { include: { user: true } }, certificates: true } },
+        sessions: { include: { materials: true }, orderBy: { startAt: "asc" } },
+        waitlistEntries: { include: { lead: true, student: { include: { user: true } } }, orderBy: { createdAt: "asc" } },
+        enrollmentOrders: { where: { status: "PAYMENT_REPORTED" }, select: { id: true } },
+      },
+      orderBy: { createdAt: "desc" },
+    });
+    res.json(groups.map(withGroupCapacity));
+  } catch (error) { next(error); }
+});
+
+router.post("/groups/:groupId/waitlist", authenticateAdmin, async (req, res, next) => {
+  try {
+    const groupId = req.params.groupId;
+    const studentId = normalizeOptionalText(req.body?.studentId);
+    const leadId = normalizeOptionalText(req.body?.leadId);
+    const [group, student, lead] = await Promise.all([
+      prisma.courseGroup.findUnique({ where: { id: groupId }, select: { id: true } }),
+      studentId ? prisma.studentProfile.findUnique({ where: { id: studentId }, include: { user: true } }) : Promise.resolve(null),
+      leadId ? prisma.lead.findUnique({ where: { id: leadId } }) : Promise.resolve(null),
+    ]);
+    if (!group) return res.status(404).json({ message: "Grupo no encontrado." });
+    if (studentId && !student) return res.status(404).json({ message: "Alumno no encontrado." });
+    if (leadId && !lead) return res.status(404).json({ message: "Interesado no encontrado." });
+
+    if (studentId) {
+      const enrollment = await prisma.groupEnrollment.findUnique({ where: { studentId_groupId: { studentId, groupId } } });
+      if (enrollment?.status === "ACTIVE") return res.status(409).json({ message: "El alumno ya está matriculado en este grupo." });
+    }
+
+    const name = normalizeOptionalText(req.body?.name)
+      || (student ? `${student.firstName} ${student.lastName}` : null)
+      || lead?.name
+      || "";
+    if (!name) return res.status(400).json({ message: "Escribe un nombre o selecciona un alumno/interesado." });
+    const email = normalizeEmail(req.body?.email || student?.user?.email || lead?.email);
+    if ((req.body?.email || student?.user?.email || lead?.email) && !email) {
+      return res.status(400).json({ message: "El correo no tiene un formato válido." });
+    }
+    const countryCode = normalizeOptionalText(req.body?.countryCode)?.toUpperCase()
+      || student?.countryCode || lead?.countryCode || null;
+    const phoneValue = normalizeOptionalText(req.body?.phone) || student?.phone || lead?.phone || "";
+    const normalizedPhone = normalizeStudentPhone(phoneValue, countryCode);
+    if (normalizedPhone.error) return res.status(400).json({ message: normalizedPhone.error });
+    const normalizedEmail = email?.toLowerCase() || null;
+
+    const matching = [
+      studentId ? { studentId } : null,
+      leadId ? { leadId } : null,
+      normalizedEmail ? { normalizedEmail } : null,
+      normalizedPhone.normalizedPhone ? { normalizedPhone: normalizedPhone.normalizedPhone } : null,
+    ].filter(Boolean);
+    if (matching.length) {
+      const duplicate = await prisma.groupWaitlistEntry.findFirst({
+        where: { groupId, status: { in: ["WAITING", "OFFERED"] }, OR: matching },
+        select: { id: true },
+      });
+      if (duplicate) return res.status(409).json({ message: "Este contacto ya está en la lista de espera del grupo." });
+    }
+
+    const entry = await prisma.groupWaitlistEntry.create({
+      data: {
+        groupId,
+        studentId,
+        leadId,
+        name,
+        email,
+        normalizedEmail,
+        phone: normalizedPhone.phone,
+        countryCode: normalizedPhone.countryCode,
+        normalizedPhone: normalizedPhone.normalizedPhone,
+        notes: normalizeOptionalText(req.body?.notes),
+      },
+      include: { lead: true, student: { include: { user: true } } },
+    });
+    res.status(201).json(entry);
+  } catch (error) { next(error); }
+});
+
+router.patch("/groups/:groupId/waitlist/:entryId", authenticateAdmin, async (req, res, next) => {
+  try {
+    const status = req.body?.status;
+    if (!["WAITING", "REMOVED"].includes(status)) {
+      return res.status(400).json({ message: "Solo se puede reactivar o retirar una entrada de la lista." });
+    }
+    const entry = await prisma.groupWaitlistEntry.findFirst({ where: { id: req.params.entryId, groupId: req.params.groupId } });
+    if (!entry) return res.status(404).json({ message: "Entrada de lista de espera no encontrada." });
+    if (entry.status === "ENROLLED") return res.status(409).json({ message: "La persona ya fue matriculada desde la lista de espera." });
+    const updated = await prisma.groupWaitlistEntry.update({
+      where: { id: entry.id },
+      data: { status, ...(status === "WAITING" ? { offeredAt: null } : {}) },
+      include: { lead: true, student: { include: { user: true } } },
+    });
+    res.json(updated);
   } catch (error) { next(error); }
 });
 
@@ -582,6 +927,8 @@ router.delete("/groups/:groupId/students/:studentId/certificate", authenticateAd
 router.post("/groups", authenticateAdmin, async (req, res, next) => {
   try {
     const { courseId, name, sessions } = req.body;
+    const capacity = normalizeCapacity(req.body?.capacity);
+    if (!capacity) return res.status(400).json({ message: "El cupo debe ser un número entero entre 1 y 1000." });
     const course = await prisma.course.findUnique({ where: { id: courseId } });
     if (!course) return res.status(404).json({ message: "Curso no encontrado." });
     if (!Array.isArray(sessions) || sessions.length < 1) {
@@ -591,7 +938,7 @@ router.post("/groups", authenticateAdmin, async (req, res, next) => {
       return res.status(400).json({ message: `Debes registrar exactamente ${course.sessionCount} sesiones.` });
     }
     const result = await prisma.$transaction(async (tx) => {
-      const group = await tx.courseGroup.create({ data: { courseId, name, schedule: "" } });
+      const group = await tx.courseGroup.create({ data: { courseId, name, schedule: "", capacity } });
       await tx.courseSession.createMany({
         data: sessions.map((s, i) => ({
           groupId: group.id,
@@ -613,10 +960,18 @@ router.post("/groups", authenticateAdmin, async (req, res, next) => {
 router.put("/groups/:id", authenticateAdmin, async (req, res, next) => {
   try {
     const { courseId, name, sessions } = req.body;
+    const capacity = normalizeCapacity(req.body?.capacity);
+    if (!capacity) return res.status(400).json({ message: "El cupo debe ser un número entero entre 1 y 1000." });
     const course = await prisma.course.findUnique({ where: { id: courseId } });
     if (!course) return res.status(404).json({ message: "Curso no encontrado." });
     const result = await prisma.$transaction(async (tx) => {
-      const group = await tx.courseGroup.update({ where: { id: req.params.id }, data: { courseId, name, schedule: "" } });
+      await tx.$queryRaw`SELECT "id" FROM "CourseGroup" WHERE "id" = ${req.params.id} FOR UPDATE`;
+      const occupiedSeats = await tx.groupEnrollment.count({ where: { groupId: req.params.id, status: "ACTIVE" } });
+      const reservedSeats = await tx.enrollmentOrder.count({ where: { groupId: req.params.id, status: "PAYMENT_REPORTED" } });
+      if (capacity < occupiedSeats + reservedSeats) {
+        throw Object.assign(new Error(`El cupo no puede ser menor que los ${occupiedSeats} alumnos matriculados y ${reservedSeats} pagos por verificar.`), { statusCode: 409 });
+      }
+      const group = await tx.courseGroup.update({ where: { id: req.params.id }, data: { courseId, name, schedule: "", capacity } });
       if (Array.isArray(sessions) && sessions.length) {
         await tx.courseSession.deleteMany({ where: { groupId: req.params.id } });
         await tx.courseSession.createMany({
@@ -635,7 +990,10 @@ router.put("/groups/:id", authenticateAdmin, async (req, res, next) => {
       return group;
     });
     res.json(result);
-  } catch (error) { next(error); }
+  } catch (error) {
+    if (error?.statusCode) return res.status(error.statusCode).json({ message: error.message });
+    next(error);
+  }
 });
 
 router.delete("/groups/:id", authenticateAdmin, async (req, res, next) => {
@@ -665,9 +1023,17 @@ router.post("/groups/:groupId/assign-student", authenticateAdmin, async (req, re
   try {
     const { studentId } = req.body;
     if (!studentId) return res.status(400).json({ message: "studentId es requerido." });
-    const row = await prisma.groupEnrollment.create({ data: { groupId: req.params.groupId, studentId } });
+    const row = await prisma.$transaction(async (tx) => {
+      await lockGroupAndAssertSeat(tx, req.params.groupId, studentId);
+      return tx.groupEnrollment.upsert({
+        where: { studentId_groupId: { studentId, groupId: req.params.groupId } },
+        create: { groupId: req.params.groupId, studentId },
+        update: { status: "ACTIVE" },
+      });
+    });
     res.status(201).json(row);
   } catch (error) {
+    if (error?.statusCode) return res.status(error.statusCode).json({ message: error.message });
     if (error?.code === "P2002") return res.status(409).json({ message: "El alumno ya esta asignado a este grupo." });
     next(error);
   }

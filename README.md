@@ -28,6 +28,11 @@ Variables disponibles:
 - `JWT_SECRET`: secreto para firmar tokens.
 - `ADMIN_EMAIL`: usuario administrador inicial.
 - `ADMIN_PASSWORD`: password del administrador inicial.
+- `SUPABASE_URL`: URL del proyecto Supabase usado por el backend.
+- `SUPABASE_SERVICE_ROLE_KEY`: clave privada de servidor para almacenar comprobantes.
+- `RESEND_API_KEY`: clave de Resend para enviar invitaciones de acceso.
+- `EMAIL_FROM`: remitente verificado en Resend (por ejemplo, `DigiFácil <accesos@tudominio.com>`).
+- `APP_URL`: URL pública del frontend, usada en el enlace de activación (local: `http://localhost:5173`).
 
 Seleccion de base de datos:
 
@@ -63,6 +68,14 @@ npm run dev
 ```
 
 La API queda disponible en `http://localhost:4000`.
+
+## Pagos e inscripciones manuales
+
+El administrador registra pagos por Yape o transferencia desde **Inscripciones / pagos**. Puede asociar la operación a un interesado o registrarla directamente, adjuntar un comprobante PNG/JPG/WebP/PDF de hasta 8 MB y revisar el abono antes de confirmar. El archivo queda en el bucket privado `digifacil-payment-proofs` de Supabase y el panel recibe un enlace firmado que vence en 5 minutos.
+
+Al confirmar, la plataforma activa la matrícula del grupo. Para una cuenta nueva crea un usuario inactivo y envía por Resend un enlace de un solo uso, vigente por 48 horas, para que el alumno configure su propia contraseña. La API puede guardar la matrícula aunque Resend no esté configurado; el panel muestra el estado y permite reenviar el acceso cuando se configure.
+
+Para correo real configura `RESEND_API_KEY`, `EMAIL_FROM` (dominio/remitente verificado en Resend) y `APP_URL` tanto en `.env.dev` como en las variables del servicio productivo. Los comprobantes usan `SUPABASE_URL` y `SUPABASE_SERVICE_ROLE_KEY`; la clave de servicio debe mantenerse solo en el backend. La migración debe aplicarse primero en desarrollo con `npm run prisma:migrate:dev`.
 
 ## Produccion
 

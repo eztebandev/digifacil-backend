@@ -55,4 +55,7 @@ export const config = {
   adminPassword: process.env.ADMIN_PASSWORD || "Digifacil2026!",
   supabaseUrl: process.env.SUPABASE_URL || "",
   supabaseServiceRoleKey: process.env.SUPABASE_SERVICE_ROLE_KEY || "",
+  resendApiKey: process.env.RESEND_API_KEY || "",
+  emailFrom: process.env.EMAIL_FROM || "",
+  appUrl: process.env.APP_URL || "http://localhost:5173",
 };

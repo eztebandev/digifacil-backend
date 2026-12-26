@@ -29,6 +29,7 @@ model Course {
   groups             CourseGroup[]
   certificates       Certificate[]
   categories         CourseCategory[]
+  leads              Lead[]
   detail             CourseDetail?
   syllabusItems      CourseSyllabusItem[]
   faqs               CourseFaq[]
@@ -116,30 +117,143 @@ enum CourseStatus {
   DISABLED
 }
 
+enum LeadStatus {
+  NEW
+  CONTACTED
+  QUALIFIED
+  CONVERTED
+  LOST
+}
+
+enum EnrollmentOrderStatus {
+  PENDING_PAYMENT
+  PAYMENT_REPORTED
+  CONFIRMED
+  REJECTED
+  CANCELLED
+}
+
+enum PaymentMethod {
+  YAPE
+  BANK_TRANSFER
+}
+
+model Lead {
+  id                String               @id @default(cuid())
+  name              String
+  phone             String
+  countryCode       String?
+  normalizedPhone   String?
+  email             String?
+  normalizedEmail   String?
+  preferredSchedule String?
+  courseId          String?
+  source            String               @default("website")
+  medium            String?
+  campaign          String?
+  referrer          String?
+  landingPath       String?
+  capturePoint      String?
+  consentedAt       DateTime
+  status            LeadStatus           @default(NEW)
+  notes             String?
+  followUpAt        DateTime?
+  createdAt         DateTime             @default(now())
+  updatedAt         DateTime             @updatedAt
+  course            Course?              @relation(fields: [courseId], references: [id], onDelete: SetNull)
+  enrollmentOrders  EnrollmentOrder[]
+  waitlistEntries   GroupWaitlistEntry[]
+
+  @@index([status, createdAt])
+  @@index([courseId])
+  @@index([normalizedPhone])
+  @@index([normalizedEmail])
+}
+
+model EnrollmentOrder {
+  id                      String                @id @default(cuid())
+  leadId                  String?
+  studentId               String?
+  groupId                 String
+  waitlistEntryId         String?
+  customerFirstName       String
+  customerLastName        String
+  customerEmail           String
+  customerPhone           String?
+  customerCountryCode     String?
+  customerNormalizedPhone String?
+  amount                  Decimal               @db.Decimal(10, 2)
+  currency                String                @default("PEN")
+  paymentMethod           PaymentMethod
+  paymentReference        String?
+  paidAt                  DateTime?
+  status                  EnrollmentOrderStatus @default(PENDING_PAYMENT)
+  notes                   String?
+  paymentProofPath        String?
+  paymentProofFileName    String?
+  paymentProofMimeType    String?
+  paymentProofUploadedAt  DateTime?
+  confirmedAt             DateTime?
+  accessEmailStatus       String?
+  accessEmailError        String?
+  accessEmailSentAt       DateTime?
+  createdAt               DateTime              @default(now())
+  updatedAt               DateTime              @updatedAt
+  lead                    Lead?                 @relation(fields: [leadId], references: [id], onDelete: SetNull)
+  student                 StudentProfile?       @relation(fields: [studentId], references: [id], onDelete: SetNull)
+  group                   CourseGroup           @relation(fields: [groupId], references: [id], onDelete: Restrict)
+  waitlistEntry           GroupWaitlistEntry?   @relation(fields: [waitlistEntryId], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt])
+  @@index([studentId])
+  @@index([groupId])
+  @@index([leadId])
+  @@index([waitlistEntryId])
+}
+
+model AccountActivation {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+}
+
 model User {
-  id             String          @id @default(cuid())
-  email          String          @unique
-  username       String          @unique
-  passwordHash   String
-  role           UserRole
-  isActive       Boolean         @default(true)
-  createdAt      DateTime        @default(now())
-  updatedAt      DateTime        @updatedAt
-  studentProfile StudentProfile?
-  teacherProfile TeacherProfile?
+  id               String              @id @default(cuid())
+  email            String              @unique
+  username         String              @unique
+  passwordHash     String
+  role             UserRole
+  isActive         Boolean             @default(true)
+  createdAt        DateTime            @default(now())
+  updatedAt        DateTime            @updatedAt
+  studentProfile   StudentProfile?
+  teacherProfile   TeacherProfile?
+  activationTokens AccountActivation[]
 }
 
 model StudentProfile {
-  id           String            @id @default(cuid())
-  userId       String            @unique
-  firstName    String
-  lastName     String
-  phone        String?
-  createdAt    DateTime          @default(now())
-  updatedAt    DateTime          @updatedAt
-  user         User              @relation(fields: [userId], references: [id], onDelete: Cascade)
-  enrollments  GroupEnrollment[]
-  certificates Certificate[]     @relation("CertificateStudent")
+  id               String               @id @default(cuid())
+  userId           String               @unique
+  firstName        String
+  lastName         String
+  phone            String?
+  countryCode      String?
+  normalizedPhone  String?
+  createdAt        DateTime             @default(now())
+  updatedAt        DateTime             @updatedAt
+  user             User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  enrollments      GroupEnrollment[]
+  certificates     Certificate[]        @relation("CertificateStudent")
+  enrollmentOrders EnrollmentOrder[]
+  waitlistEntries  GroupWaitlistEntry[]
+
+  @@index([normalizedPhone])
 }
 
 model TeacherProfile {
@@ -155,19 +269,56 @@ model TeacherProfile {
 }
 
 model CourseGroup {
-  id           String            @id @default(cuid())
-  courseId     String
-  name         String
-  schedule     String
-  createdAt    DateTime          @default(now())
-  updatedAt    DateTime          @updatedAt
-  course       Course            @relation(fields: [courseId], references: [id], onDelete: Cascade)
-  teachers     TeacherGroup[]
-  enrollments  GroupEnrollment[]
-  sessions     CourseSession[]
-  certificates Certificate[]     @relation("CertificateGroup")
+  id               String               @id @default(cuid())
+  courseId         String
+  name             String
+  schedule         String
+  capacity         Int                  @default(15)
+  createdAt        DateTime             @default(now())
+  updatedAt        DateTime             @updatedAt
+  course           Course               @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  teachers         TeacherGroup[]
+  enrollments      GroupEnrollment[]
+  sessions         CourseSession[]
+  certificates     Certificate[]        @relation("CertificateGroup")
+  enrollmentOrders EnrollmentOrder[]
+  waitlistEntries  GroupWaitlistEntry[]
 
   @@unique([courseId, name])
+}
+
+enum GroupWaitlistStatus {
+  WAITING
+  OFFERED
+  ENROLLED
+  REMOVED
+}
+
+model GroupWaitlistEntry {
+  id               String              @id @default(cuid())
+  groupId          String
+  leadId           String?
+  studentId        String?
+  name             String
+  email            String?
+  normalizedEmail  String?
+  phone            String?
+  countryCode      String?
+  normalizedPhone  String?
+  status           GroupWaitlistStatus @default(WAITING)
+  notes            String?
+  offeredAt        DateTime?
+  createdAt        DateTime            @default(now())
+  updatedAt        DateTime            @updatedAt
+  group            CourseGroup         @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  lead             Lead?               @relation(fields: [leadId], references: [id], onDelete: SetNull)
+  student          StudentProfile?     @relation(fields: [studentId], references: [id], onDelete: SetNull)
+  enrollmentOrders EnrollmentOrder[]
+
+  @@index([groupId, status, createdAt])
+  @@index([studentId])
+  @@index([normalizedEmail])
+  @@index([normalizedPhone])
 }
 
 model TeacherGroup {
