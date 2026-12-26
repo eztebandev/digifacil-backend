@@ -25,7 +25,6 @@ Variables disponibles:
 - `DATABASE_URL_PROD`: cadena de conexion PostgreSQL para produccion.
 - `PORT`: puerto del servidor.
 - `CLIENT_URL`: origen permitido para CORS.
-- `CLIENT_URLS`: orígenes adicionales separados por coma para CORS. En producción se permiten por defecto `https://digifacil.online` y `https://www.digifacil.online`.
 - `JWT_SECRET`: secreto para firmar tokens.
 - `ADMIN_EMAIL`: usuario administrador inicial.
 - `ADMIN_PASSWORD`: password del administrador inicial.
