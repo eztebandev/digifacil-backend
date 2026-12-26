@@ -59,8 +59,12 @@ async function ensureProofBucket() {
   const baseUrl = config.supabaseUrl.replace(/\/$/, "");
   const existing = await fetch(`${baseUrl}/storage/v1/bucket/${proofBucket}`, { headers: storageHeaders() });
   if (existing.ok) return;
-  if (existing.status !== 404) {
-    throw new Error("No se pudo comprobar el bucket privado de comprobantes.");
+  const existingBody = await existing.json().catch(() => ({}));
+  const bucketMissing = existing.status === 404
+    || existingBody.code === "NoSuchBucket"
+    || String(existingBody.statusCode) === "404";
+  if (!bucketMissing) {
+    throw new Error(`No se pudo comprobar el bucket privado de comprobantes (${existing.status}).`);
   }
 
   const created = await fetch(`${baseUrl}/storage/v1/bucket`, {
